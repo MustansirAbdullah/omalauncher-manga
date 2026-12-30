@@ -1,0 +1,19 @@
+#!/bin/bash
+# wake: the terminal page's opening, the phone's own stats. The page writes ~/.cache/phone as it starts and when her eyes are
+# tapped: level temp volt charging memused memtotal diskused disktotal uptime. Runs once and stops.
+for i in {1..25}; do w=$(tput cols 2>/dev/null || echo 42); [ "$w" != 80 ] && [ -n "$(find ~/.cache/phone -newermt '-20 seconds' 2>/dev/null)" ] && break; sleep .1; done; ((w>44||w<30)) && w=42
+d=$'\e[38;5;245m'; k=$'\e[38;5;236m'; b=$'\e[97m'; n=$'\e[0m'; z=.05
+read -r lv tp vo ch mu mt du dt up < ~/.cache/phone 2>/dev/null
+rep() { local s; printf -v s '%*s' "$1" ''; printf '%s' "${s// /▮}"; }
+bar() { local m=$((w-20)) f=$(($2*(w-20)/100)); ((f>m)) && f=$m; ((f<0)) && f=0; printf '%s%-9s%s%s%s%s%s%*s%s\n' "$n" "$1" "$b" "$(rep $f)" "$k" "$(rep $((m-f)))" "$b" $([[ $3 == *°* ]] && echo 11 || echo 10) "$3" "$n"; sleep $z; }
+two() { printf '%s%s%*s%s\n' "$d" "$1" $((w-1-${#1})) "$2" "$n"; sleep $z; }
+echo; two "${PHONE_NAME:-android}" "$([ -n "$up" ] && ([ $up -ge 86400 ] && printf 'awake %dd %dh' $((up/86400)) $((up%86400/3600)) || printf 'awake %dh %dm' $((up/3600)) $((up%3600/60))))"; echo
+if [ -n "$up" ]; then
+bar battery "$lv" "$lv%"
+bar heat $(( (${tp%.*}-15)*100/35 )) "${tp}°C"
+bar memory $((mu*100/mt)) "$(awk "BEGIN{printf \"%.1f/%.1fG\",$mu/1024,$mt/1024}")"
+bar storage $((du*100/dt)) "$((du/1024))/$((dt/1024))G"
+bar year $((10#$(date +%j)*100/365)) "$((10#$(date +%j)))/365"
+fi
+echo; two "$([ "$ch" = true ] && echo "plugged in" || echo "on battery"), ${vo}V" "$(ls /var/lib/pacman/local | grep -vc ALPM) packages"
+two "linux $(uname -r | cut -d- -f1)" "$(nproc) cores, all up"; echo

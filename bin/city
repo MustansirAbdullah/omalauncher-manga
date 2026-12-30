@@ -1,0 +1,422 @@
+#!/usr/bin/luajit
+-- city: draws the streets round you as a still picture for the city page, from ~/.local/share/city/map.bin (map/pack.py; OpenStreetMap, ODbL).
+-- city here | tap X Y [TURN ZOOM] | view TURN ZOOM | all | me | note TEXT | unnote N . X and Y in the picture's 1080 x 958 pixels. What the page shows is in ~/.cache/city/now.json.
+local ffi = require "ffi"; local bit = require "bit"
+ffi.cdef [[ unsigned long compressBound(unsigned long n); int open(const char*, int, int); int flock(int, int); int compress2(uint8_t*, unsigned long*, const uint8_t*, unsigned long, int); unsigned long crc32(unsigned long, const uint8_t*, unsigned int); ]]
+local zl = ffi.load("libz.so.1")
+local floor, ceil, abs, sqrt, exp, cos, sin, min, max, hyp = math.floor, math.ceil, math.abs, math.sqrt, math.exp, math.cos, math.sin, math.min, math.max, function(a, b) return math.sqrt(a * a + b * b) end
+local HOME = os.getenv("HOME"); local DATA, C = HOME .. "/.local/share/city/", HOME .. "/.cache/city/"
+-- the map's middle, also what is shown until a place is known. The same two numbers are in map/area.py
+local LAT, LON = 25.1972, 55.2744
+local W, H, TS, KY, KX = 1080, 958, 500, 110900, 111320 * cos(math.rad(LAT))
+local t0 = os.clock()
+local cmd, a1, a2, a3, a4 = arg[1] or "here", arg[2], arg[3], arg[4], arg[5]
+
+-- one at a time; of several views waiting only the last one is drawn
+if not CITY_LOCK then
+  if cmd == "view" then local h = io.open(C .. "want", "w"); h:write(a1, " ", a2); h:close() end
+  CITY_LOCK = ffi.C.open(C .. "lock", 66, 384); ffi.C.flock(CITY_LOCK, 2)
+  if cmd == "view" then local h = io.open(C .. "want"); local w = h:read("*a"); h:close(); if w ~= a1 .. " " .. a2 then os.exit(0) end end
+end
+
+-- what's kept between runs
+local function lines(f) local o = {}; local h = io.open(f); if h then for l in h:lines() do o[#o + 1] = l end h:close() end return o end
+local function write(f, s) local h = assert(io.open(f .. ".new", "w")); h:write(s); h:close(); os.rename(f .. ".new", f) end
+local V = { led = 0, mx = 0, my = 0, ax = 0, ay = 0, far = 0, n = 0, sx = 0, sy = 0, sh = 0, sel = 0, has = 0, t = 0, z = 1.75, cx = 0, cy = 0, mn = 0, mb = -1, top = 0 }
+for _, l in ipairs(lines(C .. "view")) do local k, v = l:match("^(%a+) (%S+)$"); if k and V[k] then V[k] = tonumber(v) end end
+if V.led < 1 then V.t, V.z = 38, 1.75 end; if V.led < 3 then V.led, V.mb = 3, -1 end -- another kind of small map: make it again
+local notes, been = {}, {}
+for _, l in ipairs(lines(DATA .. "notes")) do local x, y, h, t = l:match("^(%S+) (%S+) (%S+) (.+)$"); if x then notes[#notes + 1] = { x = tonumber(x), y = tonumber(y), h = tonumber(h), t = t } end end
+for _, l in ipairs(lines(DATA .. "been")) do local x, y = l:match("^(%S+) (%S+)"); if x then been[#been + 1] = { tonumber(x), tonumber(y) } end end
+local function look(t, z) t, z = tonumber(t), tonumber(z); if t and z then V.t, V.z = t, max(.7, min(2.3, z)) end end
+if cmd == "view" then look(a1, a2) elseif cmd == "tap" then look(a3, a4) end
+
+if cmd == "here" then
+  local lat, lon = (lines(DATA .. "here")[1] or ""):match("^(%S+) (%S+)"); lat, lon = tonumber(lat), tonumber(lon)
+  if not lat then lat, lon = LAT, LON end
+  local x, y = (lon - LON) * KX, (lat - LAT) * KY
+  local new = V.has == 0 or hyp(x - V.mx, y - V.my) > 40
+  local seen = false; for _, b in ipairs(been) do if hyp(b[1] - x, b[2] - y) < 100 then seen = true; break end end
+  if not seen then been[#been + 1] = { x, y }; local h = io.open(DATA .. "been", "a"); h:write(string.format("%.0f %.0f %d\n", x, y, os.time())); h:close() end
+  -- the same place again and nothing to put back: the picture stays, and so the page isn't drawn again
+  if not new and V.far == 0 and V.sel == 0 and V.ax == V.mx and V.ay == V.my and a1 ~= "again" then os.exit(0) end
+  if new then V.mx, V.my = x, y end
+  if V.far == 1 then V.z = 1.75 end; V.ax, V.ay, V.far, V.sel, V.has = V.mx, V.my, 0, 0, 1
+elseif cmd == "all" then V.far = 1 - V.far; V.z = V.far == 1 and .7 or 1.75; V.ax, V.ay, V.sel = V.mx, V.my, 0
+elseif cmd == "me" then V.ax, V.ay, V.far, V.sel, V.z = V.mx, V.my, 0, 0, 1.75
+elseif cmd == "note" then
+  local t = (a1 or ""):gsub("[%c]", " "):sub(1, 60)
+  if V.sel ~= 0 and t:match("%S") then notes[#notes + 1] = { x = V.sx, y = V.sy, h = V.sh, t = t } end; V.sel = 0
+elseif cmd == "unnote" then table.remove(notes, (tonumber(a1) or 0) + 1) end
+if V.has == 0 then os.exit(0) end
+if cmd:match("note") then local o = {}; for i, n in ipairs(notes) do o[i] = string.format("%.1f %.1f %.0f %s\n", n.x, n.y, n.h, n.t) end write(DATA .. "notes", table.concat(o)) end
+
+-- the map: only the squares in view are read
+local F = assert(io.open(DATA .. "map.bin", "rb")); assert(F:read(4) == "UAE2")
+local ntile = ffi.cast("const uint32_t*", F:read(4))[0]; local IS = F:read(ntile * 14); local IB = ffi.cast("const uint8_t*", IS); local BASE = 8 + ntile * 14
+local function i16(p) return ffi.cast("const int16_t*", p)[0] end
+local function u16(p) return ffi.cast("const uint16_t*", p)[0] end
+local function u32(p) return ffi.cast("const uint32_t*", p)[0] end
+local FEND = F:seek("end")
+local tiles = {}
+local function tile(ix, iy)
+  local k = ix * 100000 + iy; local T = tiles[k]; if T ~= nil then return T end
+  local lo, hi = 0, ntile - 1; T = false
+  while lo <= hi do
+    local m = floor((lo + hi) / 2); local p = IB + m * 14; local x, y = i16(p), i16(p + 2)
+    if x == ix and y == iy then
+      local o = u32(p + 4); local e = m + 1 < ntile and u32(p + 18) or FEND - BASE; F:seek("set", BASE + o); local s = e > o and F:read(e - o) or ""
+      T = { s = s, p = ffi.cast("const uint8_t*", s), nb = u16(p + 8), nr = u16(p + 10), w = u16(p + 12) }; break
+    elseif x < ix or (x == ix and y < iy) then lo = m + 1 else hi = m - 1 end
+  end
+  tiles[k] = T; return T
+end
+
+-- twice the size, one layer of light: 0 is black. Whatever is built is painted black over the lights behind it
+local SS = 2; local SW, SH = W * SS, H * SS
+local I = ffi.new("uint8_t[?]", SW * SH)
+local far = V.far == 1; local AX, AY = V.ax, V.ay
+-- the camera hangs over a place a little behind it, looks down and leans. Zoom 1.75 is 260 m up. The shader and the page's notes have the same numbers
+local HS = 1.75 / V.z; local CH, BACK, FL, NEAR, REACH = 260 * HS, 230 * HS, 400, 12, 2250
+local hs, hc, ds, dc, rs_, rc_ = sin(math.rad(V.t)), cos(math.rad(V.t)), sin(math.rad(42)), cos(math.rad(42)), sin(math.rad(-18)), cos(math.rad(-18))
+local PX, PY = AX - hs * BACK, AY - hc * BACK
+local f1, f2, f3 = hs * dc, hc * dc, -ds
+local r1, r2, r3 = hc * rc_ + hs * ds * rs_, -hs * rc_ + hc * ds * rs_, dc * rs_
+local u1, u2, u3 = hs * ds * rc_ - hc * rs_, hc * ds * rc_ + hs * rs_, dc * rc_
+local function cam(x, y, z) x, y, z = x - PX, y - PY, z - CH; return x * r1 + y * r2 + z * r3, x * u1 + y * u2 + z * u3, x * f1 + y * f2 + z * f3 end
+local function toground(sx, sy) local a, c = (sx - W / 2) / FL, (480 - sy) / FL; local z = f3 + r3 * a + u3 * c; if z > -.02 then return end; local m = CH / -z; return PX + (f1 + r1 * a + u1 * c) * m, PY + (f2 + r2 * a + u2 * c) * m end
+-- the middle of the small map: it stays until you look somewhere else. Windows are counted from there
+local MX, MY = V.cx, V.cy; local newmap = V.mn == 0 or V.mb ~= #been or hyp(AX - MX, AY - MY) > 150
+if newmap then MX, MY = floor(AX + .5), floor(AY + .5) end
+local function pm(x) x = x % 289; return (34 * x + 1) * x % 289 end
+local function h3(x, y) return pm(pm(x) + y % 289) / 289 end
+local function ident(x, y) return floor(abs(x) * 10 + abs(y) * 7) % 251 end
+local function facing(nx, ny) return floor(math.atan2(ny, nx) / (2 * math.pi) * 256 + .5) % 256 end
+local function ss(a, b, v) local t = max(0, min(1, (v - a) / (b - a))); return t * t * (3 - 2 * t) end
+local MAXP = 600
+local X, Y, xs = ffi.new("double[?]", MAXP), ffi.new("double[?]", MAXP), ffi.new("double[?]", MAXP)
+local qx, qy, qz = ffi.new("double[?]", MAXP), ffi.new("double[?]", MAXP), ffi.new("double[?]", MAXP)
+local function poly(n, o, keep) -- keep: only where it is brighter than what is there
+  local y0, y1 = 1e9, -1e9; for i = 0, n - 1 do local v = Y[i]; if v < y0 then y0 = v end; if v > y1 then y1 = v end end
+  for y = max(0, ceil(y0 - .5)), min(SH - 1, floor(y1 - .5)) do
+    local c, m, j = y + .5, 0, n - 1
+    for i = 0, n - 1 do
+      if (Y[i] > c) ~= (Y[j] > c) then local x = X[i] + (c - Y[i]) * (X[j] - X[i]) / (Y[j] - Y[i]); local k = m; while k > 0 and xs[k - 1] > x do xs[k] = xs[k - 1]; k = k - 1 end; xs[k] = x; m = m + 1 end
+      j = i
+    end
+    for k = 0, m - 2, 2 do
+      local i, e = ceil(xs[k] - .5), floor(xs[k + 1] - .5); if i < 0 then i = 0 end; if e >= SW then e = SW - 1 end
+      if e >= i then local p, q = y * SW + i, e - i + 1; if keep then for u = p, p + q - 1 do if I[u] < o then I[u] = o end end else ffi.fill(I + p, q, o) end end
+    end
+  end
+end
+-- from the camera's space (qx, qy, qz) onto the picture (X, Y), cut off where it's too near
+local function put(n)
+  local m = 0
+  for i = 0, n - 1 do
+    local j = i + 1; if j == n then j = 0 end; local a, b = qz[i], qz[j]
+    if a >= NEAR then X[m] = (W / 2 + FL * qx[i] / a) * SS; Y[m] = (480 - FL * qy[i] / a) * SS; m = m + 1 end
+    if (a >= NEAR) ~= (b >= NEAR) then local t = (NEAR - a) / (b - a); X[m] = (W / 2 + FL * (qx[i] + (qx[j] - qx[i]) * t) / NEAR) * SS; Y[m] = (480 - FL * (qy[i] + (qy[j] - qy[i]) * t) / NEAR) * SS; m = m + 1 end
+  end
+  return m
+end
+local function line(ax, ay, az, bx, by, bz, w, o) -- between two places in the camera's space
+  if az < NEAR and bz < NEAR then return end
+  if az < NEAR then local t = (NEAR - az) / (bz - az); ax, ay, az = ax + (bx - ax) * t, ay + (by - ay) * t, NEAR elseif bz < NEAR then local t = (NEAR - az) / (bz - az); bx, by, bz = ax + (bx - ax) * t, ay + (by - ay) * t, NEAR end
+  ax, ay, bx, by = (W / 2 + FL * ax / az) * SS, (480 - FL * ay / az) * SS, (W / 2 + FL * bx / bz) * SS, (480 - FL * by / bz) * SS
+  local dx, dy = bx - ax, by - ay; local n = sqrt(dx * dx + dy * dy); if n < .01 then return end; dx, dy = dx / n * w / 2, dy / n * w / 2
+  X[0], Y[0], X[1], Y[1], X[2], Y[2], X[3], Y[3] = ax - dy - dx * .8, ay + dx - dy * .8, bx - dy + dx * .8, by + dx + dy * .8, bx + dy + dx * .8, by - dx + dy * .8, ax + dy - dx * .8, ay - dx - dy * .8; poly(4, o, true)
+end
+local function spot(x, y, z, b, r) -- a round light, never smaller than a pixel
+  local a, c, d = cam(x, y, z); if d < NEAR + 4 then return end; a, c = (W / 2 + FL * a / d) * SS, (480 - FL * c / d) * SS; if a < -9 or c < -9 or a > SW + 9 or c > SH + 9 then return end
+  r = max(1.15, r * FL * SS / d); for v = max(0, floor(c - r)), min(SH - 1, ceil(c + r)) do for u = max(0, floor(a - r)), min(SW - 1, ceil(a + r)) do local e = r + .5 - hyp(u - a, v - c); if e > 0 then local l = b * min(1, e); local o = v * SW + u; if I[o] < l then I[o] = l end end end end
+end
+local function dim(z) return 1 - .88 * ss(700, 2100, z) end
+local function h2(x, y) local v = sin(x * 127.1 + y * 311.7) * 43758.5453; return v - floor(v) end
+local function been_(x, y)
+  local r = 170 + 60 * h2(floor(x / 40 + .5), floor(y / 40 + .5))
+  for i = 1, #been do local b = been[i]; if (b[1] - x) ^ 2 + (b[2] - y) ^ 2 < r * r then return true end end
+  return false
+end
+local function known(x, y) return not far or been_(x, y) end
+-- the squares of the map in front of the camera
+local T = {}
+for ix = floor((MX - REACH) / TS), floor((MX + REACH) / TS) do for iy = floor((MY - REACH) / TS), floor((MY + REACH) / TS) do
+  local a, _, c = cam((ix + .5) * TS, (iy + .5) * TS, 0); if c > -500 and abs(a) < c * 1.9 + 900 then local t = tile(ix, iy); if t then T[#T + 1] = { t, ix, iy } end end
+end end
+local anywater = false; for _, t in ipairs(T) do if t[1].w > 0 then anywater = true end end
+local function depth(gx, gy)
+  local ix, iy = floor(gx / TS), floor(gy / TS); local t = tile(ix, iy); if not t or t.w == 0 then return -60 end; if t.w == 2 then return 60 end
+  local cell = TS / 32; local u, v = (gx - ix * TS) / cell, (gy - iy * TS) / cell; local i, j = min(31, floor(u)), min(31, floor(v)); u, v = u - i, v - j
+  local p = ffi.cast("const int8_t*", t.p) + j * 33 + i
+  return ((p[0] * (1 - u) + p[1] * u) * (1 - v) + (p[33] * (1 - u) + p[34] * u) * v) * .5
+end
+
+-- roads, small ones first, then the cars as dark dashes on them
+local wide = { [0] = 1.8, 3.2, 5.0, 6.5, 9 }
+if cmd ~= "tap" then
+  local rd = {}
+  for _, e in ipairs(T) do
+    local t, ox, oy = e[1], e[2] * TS, e[3] * TS; local p = t.p + (t.w == 1 and 1089 or 0)
+    for _ = 1, t.nb do p = p + 6 + p[5] * 4 end
+    for _ = 1, t.nr do local n = p[1]; rd[#rd + 1] = { p[0], n, p + 2, ox, oy }; p = p + 2 + n * 4 end
+  end
+  table.sort(rd, function(a, b) return a[1] < b[1] end)
+  -- The traffic is made up: every road gets the same trails each time, along its bends. They fade out well before the horizon
+  local side, gap, every = { [0] = 2.2, 3.6, 5.4, 7, 9.5 }, { [0] = 30, 24, 20, 18, 16 }, { [0] = 0, 30, 15, 9.5, 7 }
+  local ax_, ay_, at_ = {}, {}, {}
+  for _, r in ipairs(rd) do
+    local k, n, p, ox, oy = r[1], r[2], r[3], r[4], r[5]; local id = i16(p) + i16(p + 2) * 3; local kn = known(ox + i16(p) / 10, oy + i16(p + 2) / 10); local s, near = 0, 1e9
+    for i = 0, n - 1 do ax_[i], ay_[i] = ox + i16(p + i * 4) / 10, oy + i16(p + i * 4 + 2) / 10; if i > 0 then s = s + hyp(ax_[i] - ax_[i - 1], ay_[i] - ay_[i - 1]) end; at_[i] = s; local a, _, c = cam(ax_[i], ay_[i], 0); if c > -200 and abs(a) < c * 1.5 + 260 then near = min(near, max(c, 0)) end end
+    local function piece(s0, s1, off, b0, b1) -- the road from s0 to s1, off metres beside its middle, from bright to less
+      for i = 1, n - 1 do local a, b = max(s0, at_[i - 1]), min(s1, at_[i]); local l = at_[i] - at_[i - 1]; if b > a and l > .05 then
+        local dx, dy = (ax_[i] - ax_[i - 1]) / l, (ay_[i] - ay_[i - 1]) / l; local u, v = a - at_[i - 1], b - at_[i - 1]
+        local x0, y0, z0 = cam(ax_[i - 1] + dx * u - dy * off, ay_[i - 1] + dy * u + dx * off, .5); local x1, y1, z1 = cam(ax_[i - 1] + dx * v - dy * off, ay_[i - 1] + dy * v + dx * off, .5); local z = max(20, (z0 + z1) / 2)
+        local f = (b0 + (b1 - b0) * ((a + b) / 2 - s0) / (s1 - s0)) * (1 - ss(450, 1650, z)); if f > .02 then line(x0, y0, z0, x1, y1, z1, max(1.3, min(5, .62 * FL * SS / z)), floor(f * 255)) end
+      end end
+    end
+    if near < 2250 and not kn then if k > 1 then for i = 1, n - 1 do local x0, y0, z0 = cam(ax_[i - 1], ay_[i - 1], 0); local x1, y1, z1 = cam(ax_[i], ay_[i], 0); line(x0, y0, z0, x1, y1, z1, 1.6, 48) end end
+    elseif near < 2250 then
+      if k > 0 and near < 1650 then local c = 0; local q = every[k] * h3(id, k); while q < s do c = c + 1; local h = h3(id + c, c * 3 + k); if h < .6 then
+        local e = h < .3 and 1 or -1; local len = 60 * (.5 + h3(id + c, 9)); local off = side[k] * (.2 + .55 * h3(c, id)) * e; local s0, s1 = max(0, q - len / 2), min(s, q + len / 2)
+        if s1 - s0 > 6 then for t = 0, 2 do local u, v = s0 + (s1 - s0) * t / 3, s0 + (s1 - s0) * (t + 1) / 3; local b = e > 0 and 1 - .27 * t or .46 + .27 * t; piece(u, v, off, b, b) end end
+      end; q = q + every[k] end end
+      local i, g = 1, gap[k] * (near > 1200 and 2 or 1); local q = g / 2
+      while q < s do while i < n - 1 and at_[i] < q do i = i + 1 end; local l = max(.05, at_[i] - at_[i - 1]); local dx, dy = (ax_[i] - ax_[i - 1]) / l, (ay_[i] - ay_[i - 1]) / l; local x, y = ax_[i - 1] + dx * (q - at_[i - 1]), ay_[i - 1] + dy * (q - at_[i - 1])
+        local _, _, z = cam(x, y, 0); if z < 2250 then local b = 255 * (k > 0 and 1 or .6) * dim(z); for e = 1, k > 0 and -1 or 1, -2 do spot(x - dy * side[k] * e, y + dx * side[k] * e, 0, b, .8) end end; q = q + g end
+    end
+  end
+end
+
+-- buildings, from the back
+local B, mine, md = {}, nil, 60
+for _, e in ipairs(T) do
+  local t, ox, oy = e[1], e[2] * TS, e[3] * TS; local p = t.p + (t.w == 1 and 1089 or 0)
+  for _ = 1, t.nb do
+    local n = p[5]; local h, lo = u16(p), u16(p + 2); local x, y = 0, 0; local x0, x1, y0, y1 = 1e9, -1e9, 1e9, -1e9
+    for j = 0, n - 1 do local a, b = i16(p + 6 + j * 4), i16(p + 8 + j * 4); x = x + a; y = y + b; x0 = min(x0, a); x1 = max(x1, a); y0 = min(y0, b); y1 = max(y1, b) end
+    x, y = ox + x / n / 10, oy + y / n / 10; local rad = hyp(x1 - x0, y1 - y0) / 20 + h * .6
+    if h > 5 and hyp(x - V.mx, y - V.my) < rad + 60 then -- the one you're in, or else the nearest
+      local wx, wy, c, j, d = V.mx - ox, V.my - oy, false, n - 1, 1e9
+      for i = 0, n - 1 do
+        local ax, ay, bx, by = i16(p + 6 + i * 4) / 10, i16(p + 8 + i * 4) / 10, i16(p + 6 + j * 4) / 10, i16(p + 8 + j * 4) / 10
+        if (ay > wy) ~= (by > wy) and wx < (bx - ax) * (wy - ay) / (by - ay) + ax then c = not c end
+        local l2 = (bx - ax) ^ 2 + (by - ay) ^ 2; local u = l2 > 0 and max(0, min(1, ((wx - ax) * (bx - ax) + (wy - ay) * (by - ay)) / l2)) or 0; d = min(d, hyp(ax + (bx - ax) * u - wx, ay + (by - ay) * u - wy)); j = i
+      end
+      if c then d = -h * .001 end; if d < md then md = d; mine = { x = x, y = y, h = h } end
+    end
+    local a, b, c = cam(x, y, h / 2)
+    if c + rad > NEAR and c < 2250 and abs(a) < c * 1.8 + rad * 2.1 and abs(b) < c * 1.6 + rad * 1.9 and abs(x - MX) < REACH and abs(y - MY) < REACH then B[#B + 1] = { n = n, p = p + 6, h = h, lo = lo, x = x, y = y, ox = ox, oy = oy, z = c, r = hyp(x - PX, y - PY) } end
+    p = p + 6 + n * 4
+  end
+end
+table.sort(B, function(a, b) if a.r ~= b.r then return a.r > b.r end; return a.lo < b.lo end)
+local gx, gy, ca, cb, cc = ffi.new("double[256]"), ffi.new("double[256]"), ffi.new("double[256]"), ffi.new("double[256]"), ffi.new("double[256]")
+local ord = {}
+local function shape(b, f) -- f(from, to, nx, ny): the walls that face the camera, back to front, then f(-1) for the roof if it can be seen
+  local n, ar = b.n, 0; for i = 0, n - 1 do gx[i] = b.ox + i16(b.p + i * 4) / 10; gy[i] = b.oy + i16(b.p + i * 4 + 2) / 10; ca[i], cb[i], cc[i] = cam(gx[i], gy[i], 0) end
+  for i = 0, n - 1 do local j = (i + 1) % n; ar = ar + (gx[i] - gx[0]) * (gy[j] - gy[0]) - (gx[j] - gx[0]) * (gy[i] - gy[0]) end
+  local s, m = ar > 0 and 1 or -1, 0
+  for i = 0, n - 1 do local j = (i + 1) % n; local nx, ny = s * (gy[j] - gy[i]), -s * (gx[j] - gx[i]); if (PX - gx[i]) * nx + (PY - gy[i]) * ny > 0 then m = m + 1; ord[m] = { i, j, nx, ny, hyp((gx[i] + gx[j]) / 2 - PX, (gy[i] + gy[j]) / 2 - PY) } end end
+  for i = m + 1, #ord do ord[i] = nil end; table.sort(ord, function(a, c) return a[5] > c[5] end)
+  for k = 1, m do f(ord[k][1], ord[k][2], ord[k][3], ord[k][4]) end; if CH > b.h then f(-1) end
+end
+-- a piece of a wall: from p to q along it, from z0 to z1 up
+local function face(i, j, p, q, z0, z1)
+  local ax, ay, az, dx, dy, dz = ca[i], cb[i], cc[i], ca[j] - ca[i], cb[j] - cb[i], cc[j] - cc[i]
+  qx[0], qy[0], qz[0] = ax + dx * p + r3 * z0, ay + dy * p + u3 * z0, az + dz * p + f3 * z0; qx[1], qy[1], qz[1] = ax + dx * q + r3 * z0, ay + dy * q + u3 * z0, az + dz * q + f3 * z0
+  qx[2], qy[2], qz[2] = ax + dx * q + r3 * z1, ay + dy * q + u3 * z1, az + dz * q + f3 * z1; qx[3], qy[3], qz[3] = ax + dx * p + r3 * z1, ay + dy * p + u3 * z1, az + dz * p + f3 * z1
+  return put(4)
+end
+local function roof(b) for i = 0, b.n - 1 do qx[i], qy[i], qz[i] = ca[i] + r3 * b.h, cb[i] + u3 * b.h, cc[i] + f3 * b.h end; return put(b.n) end
+
+-- a tap: the front building under the finger, or else the ground there
+if cmd == "tap" then
+  local tx, ty = (tonumber(a1) or 0) * SS, (tonumber(a2) or 0) * SS; local hit
+  local function inside(n) local c, j = false, n - 1; for i = 0, n - 1 do if (Y[i] > ty) ~= (Y[j] > ty) and tx < (X[j] - X[i]) * (ty - Y[i]) / (Y[j] - Y[i]) + X[i] then c = not c end; j = i end return c end
+  for k = #B, 1, -1 do local b = B[k]; if known(b.x, b.y) then shape(b, function(i, j) if hit then return end; if inside(i >= 0 and face(i, j, 0, 1, b.lo, b.h) or roof(b)) then hit = b end end) end; if hit then break end end
+  local again
+  if hit and not far then
+    if V.sel ~= 0 and hyp(V.sx - hit.x, V.sy - hit.y) < 1 then V.sel = 0 else V.sel, V.sx, V.sy, V.sh = 1, hit.x, hit.y, hit.h end; again = true
+  else
+    local x, y = toground(tx / SS, ty / SS); if hit then x, y = hit.x, hit.y end
+    if x and hyp(x - AX, y - AY) < 2200 then V.ax, V.ay = x, y; if far then V.z = 1.75 end; V.far, V.sel = 0, 0 end; again = true
+  end
+  if again then -- another picture: start over from there
+    local o = {}; for k, v in pairs(V) do o[#o + 1] = k .. " " .. string.format("%.10g", v) .. "\n" end; write(C .. "view", table.concat(o)); arg[1], arg[2], arg[3] = "draw", nil, nil; F:close(); return dofile(arg[0])
+  end
+end
+
+-- how many of a building's windows are lit, the same everywhere: nothing marks where you are
+local function act(id) local k = h3(id, 11); return k < .10 and .06 or k < .5 and .30 + .22 * h3(id, 5) or .55 + .33 * h3(id, 7) end
+for _, b in ipairs(B) do
+  local on = known(b.x, b.y); local sel = V.sel ~= 0 and hyp(V.sx - b.x, V.sy - b.y) < 1
+  -- what's taller than the camera and right in front of it would fill the picture: that is cut away
+  NEAR = b.h > CH and 40 or 12
+  local id = ident(b.x, b.y); local z = max(NEAR, b.z); local ink = sel and 246 or floor((on and 66 or 40) * (1 - .7 * ss(300, 2200, z))); local tk = sel and 4 or max(1.5, min(3.4, 1100 / z)); local pa = act(id)
+  shape(b, function(i, j, nx, ny)
+    if i >= 0 then
+      local l = hyp(nx, ny); if l < .05 then return end; nx, ny = nx / l, ny / l
+      local n = face(i, j, 0, 1, b.lo, b.h); if n > 2 then poly(n, 0) end
+      local zw = max(NEAR, cc[i] * .5 + cc[j] * .5 + f3 * b.h * .5)
+      if on and zw < 2250 then
+        -- windows, counted along the wall and up from the ground, in the shader too; far away fewer and bigger ones
+        local px = 3.6 * FL / zw; local k2 = px > 6 and 1 or px > 3 and 2 or px > 1.5 and 4 or 8; local fh, bay = 3.6 * k2, 3.4 * k2; local w = facing(nx, ny); local a = w / 128 * math.pi; local tx, ty = -sin(a), cos(a)
+        local ua, ub = (gx[i] - MX) * tx + (gy[i] - MY) * ty, (gx[j] - MX) * tx + (gy[j] - MY) * ty; local lo, hi = min(ua, ub), max(ua, ub); local bright = 255 * dim(zw)
+        if hi - lo > 1 then for v = ceil(b.lo / fh), floor(b.h / fh) - 1 do
+          local f = h3(v * 7 + w, id + 3); local p = f < .12 and .95 or f < .20 and .05 or pa
+          for u = ceil(lo / bay - .24), floor(hi / bay - .76) do if h3(u + w * 3, v * 13 + id) < p * .85 then
+            local c = bright * (.45 + .55 * h3(u * 5 + v, id + w))
+            local m = face(i, j, ((u + .24) * bay - ua) / (ub - ua), ((u + .76) * bay - ua) / (ub - ua), (v + .26) * fh, (v + .78) * fh); if m > 2 then poly(m, c, true) end
+          end end
+        end end
+      end
+      local e0, e1 = b.lo, b.h
+      line(ca[i] + r3 * e0, cb[i] + u3 * e0, cc[i] + f3 * e0, ca[i] + r3 * e1, cb[i] + u3 * e1, cc[i] + f3 * e1, tk, ink); line(ca[j] + r3 * e0, cb[j] + u3 * e0, cc[j] + f3 * e0, ca[j] + r3 * e1, cb[j] + u3 * e1, cc[j] + f3 * e1, tk, ink)
+      line(ca[i] + r3 * e1, cb[i] + u3 * e1, cc[i] + f3 * e1, ca[j] + r3 * e1, cb[j] + u3 * e1, cc[j] + f3 * e1, tk, ink)
+    else
+      local n = roof(b); if n > 2 then poly(n, 0) end; local h = b.h
+      for q = 0, b.n - 1 do local k = (q + 1) % b.n; line(ca[q] + r3 * h, cb[q] + u3 * h, cc[q] + f3 * h, ca[k] + r3 * h, cb[k] + u3 * h, cc[k] + f3 * h, tk, ink) end
+    end
+  end)
+end
+
+-- down to size, with a glow close to the lights only, so the rest stays black
+local raw = ffi.new("uint8_t[?]", (W + 1) * H)
+do
+  local N = W * H; local A, b1, b2, T_ = ffi.new("float[?]", N), ffi.new("float[?]", N), ffi.new("float[?]", N), ffi.new("float[?]", N)
+  for y = 0, H - 1 do for x = 0, W - 1 do local i = y * 2 * SW + x * 2; A[y * W + x] = (I[i] + I[i + 1] + I[i + SW] + I[i + SW + 1]) / 1020 end end
+  local function blur(to, k) -- a box, across and then down
+    local w = 1 / (2 * k + 1)
+    for y = 0, H - 1 do local o, a = y * W, 0; for x = 0, k - 1 do a = a + A[o + x] end; for x = 0, W - 1 do if x + k < W then a = a + A[o + x + k] end; if x - k - 1 >= 0 then a = a - A[o + x - k - 1] end; T_[o + x] = a * w end end
+    local c = ffi.new("float[?]", W); for y = 0, k - 1 do for x = 0, W - 1 do c[x] = c[x] + T_[y * W + x] end end
+    for y = 0, H - 1 do local p, q, o = (y + k) * W, (y - k - 1) * W, y * W; if y + k < H then for x = 0, W - 1 do c[x] = c[x] + T_[p + x] end end; if q >= 0 then for x = 0, W - 1 do c[x] = c[x] - T_[q + x] end end; for x = 0, W - 1 do to[o + x] = c[x] * w end end
+  end
+  blur(b1, 2); blur(b2, 10)
+  for y = 0, H - 1 do local o, q = y * (W + 1), y * W; raw[o] = 0; for x = 0, W - 1 do local i = q + x; raw[o + 1 + x] = 18 + 228 * min(1, A[i] * 1.2 + max(0, b1[i] - .03) * .5 + max(0, b2[i] - .06) * .45) end end
+end
+
+-- the picture, 256 greys of the theme
+local function be(v) return string.char(bit.band(bit.rshift(v, 24), 255), bit.band(bit.rshift(v, 16), 255), bit.band(bit.rshift(v, 8), 255), bit.band(v, 255)) end
+local function chunk(k, d) local s = k .. d; return be(#d) .. s .. be(tonumber(zl.crc32(0, s, #s))) end
+local function png(name, w, h, kind, raw, size, level, plte)
+  local n = zl.compressBound(size); local out, ln = ffi.new("uint8_t[?]", n), ffi.new("unsigned long[1]", n); assert(zl.compress2(out, ln, raw, size, level) == 0)
+  local f = assert(io.open(C .. name, "wb")); f:write("\137PNG\r\n\26\n", chunk("IHDR", be(w) .. be(h) .. "\8" .. string.char(kind) .. "\0\0\0"), plte and chunk("PLTE", plte) or "", chunk("IDAT", ffi.string(out, ln[0])), chunk("IEND", "")); f:close()
+end
+V.n = (V.n + 1) % 1000; local name = "c" .. V.n .. ".png"
+do
+  local pal = {}; for v = 0, 255 do local t = (v - 18) / 185; local function c(a, b) return string.char(max(0, min(255, floor(a + (b - a) * t + .5)))) end; pal[#pal + 1] = c(17, 203) .. c(18, 204) .. c(20, 203) end
+  png(name, W, H, 3, raw, (W + 1) * H, 5, table.concat(pal))
+end
+local function tell()
+  local o = {}; for k, v in pairs(V) do o[#o + 1] = k .. " " .. string.format("%.10g", v) .. "\n" end; write(C .. "view", table.concat(o))
+  local N = {}
+  for i, n in ipairs(notes) do if hyp(n.x - V.ax, n.y - V.ay) < 1600 then N[#N + 1] = string.format('{"i":%d,"x":%.1f,"y":%.1f,"h":%.0f,"t":"%s"}', i - 1, n.x - V.ax, n.y - V.ay, n.h, (n.t:gsub('[\\"]', "\\%0"))) end end
+  local b = function(v) return v and "true" or "false" end
+  write(C .. "now.json", string.format('{"img":"%s","t":%.10g,"z":%.10g,"far":%s,"away":%s,"sel":%s,"ms":%d,"map":"%s","kind":"%s","coarse":"%s","map2":"%s","kind2":"%s","coarse2":"%s","top":%.1f,"at":[%.1f,%.1f],"me":[%.1f,%.1f],"pick":[%.1f,%.1f,%d],"mine":[%.1f,%.1f,%d,%.0f],"notes":[%s]}' .. "\n",
+    "~/.cache/city/" .. name, V.t, V.z, b(far), b(hyp(V.ax - V.mx, V.ay - V.my) > 30), b(V.sel ~= 0), (os.clock() - t0) * 1000, "~/.cache/city/m" .. V.mn .. ".png", "~/.cache/city/k" .. V.mn .. ".png", "~/.cache/city/b" .. V.mn .. ".png", "~/.cache/city/x" .. V.mn .. ".png", "~/.cache/city/y" .. V.mn .. ".png", "~/.cache/city/z" .. V.mn .. ".png", V.top,
+    V.ax - V.cx, V.ay - V.cy, V.mx - V.cx, V.my - V.cy, V.sx - V.cx, V.sy - V.cy, V.sel ~= 0 and ident(V.sx, V.sy) or -1, mine and mine.x - V.cx or 0, mine and mine.y - V.cy or 0, mine and ident(mine.x, mine.y) or -1, mine and mine.h or 0, table.concat(N, ",")))
+end
+tell()
+-- the last few stay: after quick moves the page may still show an older one
+for i = 5, 12 do os.remove(C .. "c" .. ((V.n - i) % 1000) .. ".png") end
+if not newmap then os.exit(0) end
+
+-- the small map for the shader: 1024 squares each way round MX, MY, north at the top.
+-- m: a roof's height, where its nearest wall faces, how far inside that wall the square's middle is; on open ground the nearest street lamp.
+-- k: what it is (0 open, 1 road, 2 water, 3 shore, 4 building; 8 you've been there), the building's number or the road's size,
+-- how far inside the road's edge it is, or on a building how far along the wall its nearest corner is.
+-- b: the highest point of every 16 squares.
+local t1 = os.clock()
+-- the launcher halves pictures over about 1060 pixels, so there are two: 2 m squares near by, 4.5 m ones further out
+local num, top = 0, 0
+local function small(CS, m_, k_, b_)
+local G = 1024; local HF = G * CS / 2; local ox0, oy0 = MX - HF, MY - HF
+local hh, own, best = ffi.new("float[?]", G * G), ffi.new("int32_t[?]", G * G), ffi.new("float[?]", G * G)
+local m, k = ffi.new("uint8_t[?]", (G * 3 + 1) * G), ffi.new("uint8_t[?]", (G * 3 + 1) * G)
+local function at(i, j) return (G - 1 - j) * (G * 3 + 1) + 1 + i * 3 end
+local E = {}
+for ix = floor(ox0 / TS), floor((MX + HF) / TS) do for iy = floor(oy0 / TS), floor((MY + HF) / TS) do local t = tile(ix, iy); if t then E[#E + 1] = { t, ix * TS, iy * TS } end end end
+-- water
+for _, e in ipairs(E) do if e[1].w > 0 then
+  for j = max(0, floor((e[3] - oy0) / CS)), min(G - 1, floor((e[3] + TS - oy0) / CS) - 1) do for i = max(0, floor((e[2] - ox0) / CS)), min(G - 1, floor((e[2] + TS - ox0) / CS) - 1) do
+    local d = depth(ox0 + (i + .5) * CS, oy0 + (j + .5) * CS); if d > 0 then k[at(i, j)] = 2 end
+  end end
+end end
+-- roads, and the cars where the still picture has them
+local function near(ax, ay, bx, by, w, f) -- f(square, i, j, how far along, how far beside) for the squares near a line
+  local x0, x1, y0, y1 = max(0, floor((min(ax, bx) - w - ox0) / CS)), min(G - 1, floor((max(ax, bx) + w - ox0) / CS)), max(0, floor((min(ay, by) - w - oy0) / CS)), min(G - 1, floor((max(ay, by) + w - oy0) / CS))
+  if x1 < x0 or y1 < y0 then return end
+  local dx, dy = bx - ax, by - ay; local l = hyp(dx, dy); if l < .01 then return end; dx, dy = dx / l, dy / l
+  for j = y0, y1 do
+    local cy = oy0 + (j + .5) * CS - ay; local a, b = x0, x1
+    if abs(dy) > .02 then local p, q = (cy * dx - w) / dy, (cy * dx + w) / dy; if p > q then p, q = q, p end; a, b = max(a, floor((p + ax - ox0) / CS - .5)), min(b, ceil((q + ax - ox0) / CS - .5)) end
+    for i = a, b do local cx = ox0 + (i + .5) * CS - ax; local s, d = cx * dx + cy * dy, cy * dx - cx * dy; if abs(d) <= w and s > -w and s < l + w then f(j * G + i, i, j, s, d, l) end end
+  end
+end
+for _, e in ipairs(E) do
+  local t, ox, oy = e[1], e[2], e[3]; local p = t.p + (t.w == 1 and 1089 or 0)
+  for _ = 1, t.nb do p = p + 6 + p[5] * 4 end
+  for _ = 1, t.nr do
+    local kind, n = p[0], p[1]; p = p + 2; local kn = been_(ox + i16(p) / 10, oy + i16(p + 2) / 10) and 8 or 0
+    local along_ = 0
+    for i = 0, n - 2 do
+      local qx, qy = i16(p + i * 4), i16(p + i * 4 + 2); local ax, ay, bx, by = ox + qx / 10, oy + qy / 10, ox + i16(p + i * 4 + 4) / 10, oy + i16(p + i * 4 + 6) / 10
+      near(ax, ay, bx, by, wide[kind] + 6, function(_, a, b, along, d, l)
+        local o = at(a, b); local e = max(1, min(255, floor((wide[kind] - hyp(d, max(0, -along, along - l))) * 12 + 128.5))); k[o] = bit.bor(k[o], kn)
+        if e > k[o + 2] or (e > 128 and kind > k[o + 1]) then k[o + 1], k[o + 2] = kind, max(e, k[o + 2]); if e > 128 then k[o] = bit.bor(bit.band(k[o], 248), 1) end end
+      end)
+      local l = hyp(bx - ax, by - ay); local lamp, off = ({ [0] = 30, 24, 20, 18, 16 })[kind], ({ [0] = 2.2, 3.6, 5.4, 7, 9.5 })[kind]; local q = lamp - along_ % lamp; along_ = along_ + l
+      while q < l do for e = 1, kind > 0 and -1 or 1, -2 do
+        local x, y = (ax + (bx - ax) * q / l - (by - ay) / l * off * e - ox0) / CS, (ay + (by - ay) * q / l + (bx - ax) / l * off * e - oy0) / CS; local i0, j0 = floor(x), floor(y)
+        if i0 > 2 and j0 > 2 and i0 < G - 3 and j0 < G - 3 then for j = j0 - 2, j0 + 2 do for i = i0 - 2, i0 + 2 do
+          local dx, dy = (x - i - .5) * CS, (y - j - .5) * CS; local o = at(i, j); local d = dx * dx + dy * dy
+          if m[o + 1] == 0 or d < ((m[o + 1] - 128) / 10) ^ 2 + ((m[o + 2] - 128) / 10) ^ 2 then m[o + 1], m[o + 2] = max(1, floor(dx * 10 + 128.5)), max(1, floor(dy * 10 + 128.5)) end
+        end end end
+      end; q = q + lamp end
+    end
+    p = p + n * 4
+  end
+end
+-- buildings: the highest one keeps the square
+num, top = 0, 0
+for _, e in ipairs(E) do
+  local t, ox, oy = e[1], e[2], e[3]; local p = t.p + (t.w == 1 and 1089 or 0)
+  for _ = 1, t.nb do
+    local n, h = p[5], u16(p); num = num + 1; local cx, cy, ar, y0, y1 = 0, 0, 0, 1e9, -1e9
+    for i = 0, n - 1 do gx[i] = ox + i16(p + 6 + i * 4) / 10; gy[i] = oy + i16(p + 8 + i * 4) / 10; cx = cx + i16(p + 6 + i * 4); cy = cy + i16(p + 8 + i * 4); y0 = min(y0, gy[i]); y1 = max(y1, gy[i]) end
+    cx, cy = ox + cx / n / 10, oy + cy / n / 10; p = p + 6 + n * 4
+    if abs(cx - MX) < HF + 300 and abs(cy - MY) < HF + 300 then
+      local id, kn = ident(cx, cy), been_(cx, cy) and 12 or 4; local some = false; top = max(top, h)
+      local function take(q, i, j) hh[q] = h; own[q] = num; best[q] = 1e9; local o = at(i, j); m[o] = min(255, ceil(sqrt(h / 830) * 255)); m[o + 1] = 0; m[o + 2] = 255; k[o] = kn; k[o + 1] = id; k[o + 2] = 0 end
+      for j = max(0, floor((y0 - oy0) / CS)), min(G - 1, floor((y1 - oy0) / CS)) do
+        local c, z = oy0 + (j + .5) * CS, 0; local b = n - 1
+        for a = 0, n - 1 do
+          if (gy[a] > c) ~= (gy[b] > c) then local x = gx[a] + (c - gy[a]) * (gx[b] - gx[a]) / (gy[b] - gy[a]); local q = z; while q > 0 and xs[q - 1] > x do xs[q] = xs[q - 1]; q = q - 1 end; xs[q] = x; z = z + 1 end
+          b = a
+        end
+        for a = 0, z - 2, 2 do for i = max(0, ceil((xs[a] - ox0) / CS - .5)), min(G - 1, floor((xs[a + 1] - ox0) / CS - .5)) do local q = j * G + i; if hh[q] <= h then take(q, i, j) end end end
+      end
+      for i = 0, n - 1 do local j = (i + 1) % n; ar = ar + (gx[i] - gx[0]) * (gy[j] - gy[0]) - (gx[j] - gx[0]) * (gy[i] - gy[0]) end
+      local s = ar > 0 and 1 or -1
+      for i = 0, n - 1 do
+        local j = (i + 1) % n; local f = facing(s * (gy[j] - gy[i]), -s * (gx[j] - gx[i]))
+        near(gx[i], gy[i], gx[j], gy[j], 5, function(q, a, b, along, d, l)
+          d = d * s; local out = max(0, -along, along - l)
+          -- a square the wall only just cuts belongs to the building too, if nothing else stands there: the shader cuts it along the wall
+          if own[q] ~= num and d < 0 and d > -.72 * CS and out < 1 and hh[q] < h * .6 then take(q, a, b) end
+          if own[q] == num then local far_ = abs(d) + out * 1.5; if far_ < best[q] then best[q] = far_; local o = at(a, b); m[o + 1] = f; m[o + 2] = max(0, min(254, floor(d * 25 + 128.5))); k[o + 2] = max(1, min(255, floor((along < l / 2 and -along or l - along) * s * 5 + 128.5))) end end
+        end)
+      end
+    end
+  end
+end
+local cb = G / 16; local co = ffi.new("uint8_t[?]", (cb * 3 + 1) * cb)
+for j = 0, G - 1 do for i = 0, G - 1 do local v = m[at(i, j)]; if v > 0 then local o = (cb - 1 - floor(j / 16)) * (cb * 3 + 1) + 1 + floor(i / 16) * 3; if v > co[o] then co[o] = v end end end end
+png(m_ .. ".png", G, G, 2, m, (G * 3 + 1) * G, 1); png(k_ .. ".png", G, G, 2, k, (G * 3 + 1) * G, 1); png(b_ .. ".png", cb, cb, 2, co, (cb * 3 + 1) * cb, 6)
+end
+local N = V.mn % 1000 + 1; small(4.5, "x" .. N, "y" .. N, "z" .. N); local t9 = top; small(2, "m" .. N, "k" .. N, "b" .. N)
+V.mn = N; V.cx, V.cy, V.mb, V.top = MX, MY, #been, max(top, t9)
+tell()
+for i = 3, 7 do for _, c in ipairs { "m", "k", "b", "x", "y", "z" } do os.remove(C .. c .. ((V.mn - 1 - i) % 1000 + 1) .. ".png") end end
+if os.getenv("CITY_SAY") then print("still " .. (t1 - t0) .. " map " .. (os.clock() - t1) .. " buildings " .. num .. " top " .. top) end

@@ -1,0 +1,16 @@
+#!/usr/bin/perl
+# waits for the step reader and the location app on 127.0.0.1: steps go to ~/.cache/steps.json, a place has the city drawn (city here); asleep until then
+use Socket; use POSIX 'setsid';
+socket(my $s, PF_INET, SOCK_STREAM, 0) or die; setsockopt($s, SOL_SOCKET, SO_REUSEADDR, 1);
+bind($s, sockaddr_in(47391, INADDR_LOOPBACK)) or exit; # already running
+listen($s, 2); $SIG{CHLD} = 'IGNORE'; exit if fork; setsid; open STDIN, '</dev/null'; open STDOUT, '>/dev/null'; open STDERR, '>/dev/null'; $0 = 'steps-listen';
+my $f = "$ENV{HOME}/.cache/steps.json";
+while (1) {
+  accept(my $c, $s) or next;
+  eval { local $SIG{ALRM} = sub { die }; alarm 5; my $l = '';
+    while (length $l < 65536 && $l !~ /\n/) { sysread($c, $l, 16384, length $l) or last }
+    if ($l =~ /^(\{"day":"[\d-]{10}"(?:,"[a-z]+":(?:null|\[[\d,]+\]))+\})\n/) { my $n = "$1\n"; my $was = ''; if (open my $r, '<', $f) { local $/; $was = <$r> // ''; close $r } if ($was ne $n) { open my $o, '>', "$f.new" or die; print $o $n; close $o; rename "$f.new", $f } syswrite $c, "1" }
+    elsif ($l =~ /^here (-?\d+\.\d+ -?\d+\.\d+ \d+ \d+)\n/) { my $d = "$ENV{HOME}/.local/share/city"; open my $o, '>', "$d/here.new" or die; print $o "$1\n"; close $o; rename "$d/here.new", "$d/here"; syswrite $c, "1";
+      if (!fork) { close $s; close $c; exec 'luajit', "$ENV{HOME}/.local/bin/city", 'here'; exit } }
+    alarm 0 }; alarm 0; close $c;
+}

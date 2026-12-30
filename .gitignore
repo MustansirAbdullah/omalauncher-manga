@@ -1,0 +1,7 @@
+*.apk
+*.idsig
+*.jks
+*.bin
+*.pbf
+out/
+__pycache__/
